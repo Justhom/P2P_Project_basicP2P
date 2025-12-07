@@ -9,7 +9,7 @@
 #include <atomic>
 #include <functional>
 
-#include "p2p_protocol.hpp"      // helpers de protocole
+#include "p2p_protocol.hpp"      // helpers de protocole  
 
 #ifndef P2P_PROTOCOL_HEADER
 # error "❌ Mauvais header: p2p_protocol.hpp non chargé ou header conflit."
@@ -121,8 +121,11 @@ public:
         , acceptor_(io, tcp::endpoint(tcp::v4(), listen_port))
         , listen_port_(listen_port)
         , bootstrap_(std::move(bootstrap))
-        , seen_(1000) // LRU de 1000 messages
     {}
+    using AppHandler = std::function<void(const ParsedLine&,
+                                          const std::string& /*raw*/,
+                                          std::shared_ptr<Session>)>;
+
 
     void start() {
         std::cout << "[" << name_ << "] node_id=" << node_id_
@@ -134,60 +137,52 @@ public:
         for (auto& [h, p] : bootstrap_) {
             connect_to(h, p);
         }
-
-        // Boucle d'input utilisateur (stdin) dans un thread séparé:
-        // chaque ligne tapée est diffusée en 'CHAT'
-        input_thread_ = std::thread([self=shared_from_this()] {
-            std::string line;
-            while (std::getline(std::cin, line)) {
-                // Encapsule en CHAT (msg_id unique)
-                std::string msg = make_CHAT(gen_msg_id(), self->node_id_, self->name_, line);
-                // Diffuse localement (affiche) + envoie aux pairs
-                self->on_chat_local(msg);
-            }
-        });
-    }
-
-    ~Node() { // arrêt propre du thread input_thread
-        if (input_thread_.joinable()) 
-        input_thread_.join();
     }
 
     // Callback principal: chaque Session appelle ceci quand une ligne arrive
     void on_line_received(const std::string& raw, std::shared_ptr<Session> src) {
-        auto parsed = parse_line(raw);
-        if (!parsed) return; // ligne invalide
+    auto parsed = parse_line(raw);
+    if (!parsed) return;
+    if (parsed->version != 1) return;
 
-        if (parsed->version != 1) return; // version non supportée
-
-        switch (parsed->type) {
-            case MsgType::JOIN:  handle_JOIN(*parsed, src);  break;
-            case MsgType::PEERS: handle_PEERS(*parsed, src); break;
-            case MsgType::CHAT:  handle_CHAT(*parsed, src, raw); break;
-            case MsgType::PING:
-            case MsgType::PONG:
-            case MsgType::UNKNOWN:
-            default: /* non utilisé dans v0 */ break;
-        }
+    // 1) messages "coeur" P2P
+    if (parsed->type == "JOIN") {
+        handle_JOIN(*parsed, src);
+        return;
+    }
+    if (parsed->type == "PEERS") {
+        handle_PEERS(*parsed, src);
+        return;
     }
 
-    // Diffuse un message "CHAT" émis localement (par l'utilisateur)
-    void on_chat_local(const std::string& chat_line) {
-        // Affiche localement pour retour utilisateur
-        auto p = parse_line(chat_line);
-        if (p && p->type == MsgType::CHAT && p->fields.size() >= 4) {
-            const std::string& payload = p->fields[3];
-            std::cout << "[" << name_ << "] " << payload << "\n";
-            // Dédup locale: marque comme vu avant d'envoyer (sinon renverra boucle locale si écho)
-            if (p->fields.size() >= 1) {
-                const std::string& msg_id = p->fields[0];
-                seen_.seen_or_insert(msg_id);
-            }
+    // 2) messages applicatifs (CHAT, etc.)
+    Node::AppHandler handler;
+    {
+        std::lock_guard<std::mutex> lg(mu_handlers_);
+        auto it = app_handlers_.find(parsed->type);
+        if (it != app_handlers_.end()) {
+            handler = it->second; // on copie le handler hors du lock
         }
-
-        // Envoie aux pairs
-        broadcast_except(chat_line, nullptr);
     }
+    if (handler) {
+        handler(*parsed, raw, src);
+    }
+}
+
+
+    // Enregistre un handler pour un type applicatif (ex: "CHAT", "ORDER", etc.)
+    void register_app_handler(std::string type, AppHandler h) {
+        std::lock_guard<std::mutex> lg(mu_handlers_);
+        app_handlers_[std::move(type)] = std::move(h);
+    }
+
+    // Diffuse une ligne brute à tous les pairs (outil pour la couche métier)
+    void broadcast(const std::string& line, std::shared_ptr<Session> except = nullptr) {
+        broadcast_except(line, except);
+    }
+
+    const std::string& node_id() const { return node_id_; }
+    const std::string& name()   const { return name_;   }
 
 private:
     // -------------------------
@@ -299,24 +294,6 @@ private:
         }
     }
 
-    void handle_CHAT(const ParsedLine& p, std::shared_ptr<Session> src, const std::string& raw) {
-        // 1|CHAT|<msg_id>|<sender_id>|<payload>
-        if (p.fields.size() < 4) return;
-        const std::string& msg_id = p.fields[0];
-        const std::string& sender = p.fields[1];
-         const std::string& sender_name = p.fields[2];
-        const std::string& payload = p.fields[3];
-
-        // Déduplication: si déjà vu -> on ne relaie pas, on n'affiche pas
-        if (seen_.seen_or_insert(msg_id)) return;
-
-        // Affiche localement
-        std::cout << "[" << sender_name << "] " << payload << "\n";
-
-        // Relaye aux autres pairs (sauf la source)
-        relay_to_others(raw, src);
-    }
-
     // -------------------------
     // Aides de diffusion
     // -------------------------
@@ -406,67 +383,7 @@ private:
     // Ensemble d'endpoints "host:port" connus (pour PEERS)
     std::unordered_set<std::string> known_eps_;
 
-    // Déduplication de messages
-    MsgIdLRU seen_;
-
-    // Thread de lecture clavier
-    std::thread input_thread_;
+    // Handlers applicatifs (par type texte, ex: "CHAT")
+    std::unordered_map<std::string, AppHandler> app_handlers_;
+    std::mutex mu_handlers_;
 };
-
-// -------------------------
-// Parsing CLI minimal
-// -------------------------
-struct Args {
-    std::string name = "node";
-    uint16_t listen = 0;
-    std::vector<std::pair<std::string, uint16_t>> peers;
-};
-
-static std::optional<Args> parse_args(int argc, char** argv) {
-    Args a;
-    for (int i = 1; i < argc; ++i) {
-        std::string s = argv[i];
-        if (s == "--listen" && i+1 < argc) {
-            a.listen = static_cast<uint16_t>(std::stoi(argv[++i]));
-        } else if (s == "--name" && i+1 < argc) {
-            a.name = argv[++i];
-        } else if (s == "--peer" && i+1 < argc) {
-            std::string hp = argv[++i];
-            auto pos = hp.find(':');
-            if (pos == std::string::npos) return std::nullopt;
-            std::string h = hp.substr(0, pos);
-            uint16_t p = static_cast<uint16_t>(std::stoi(hp.substr(pos+1)));
-            a.peers.emplace_back(std::move(h), p);
-        } else {
-            std::cerr << "Unknown arg: " << s << "\n";
-            return std::nullopt;
-        }
-    }
-    if (a.listen == 0) {
-        std::cerr << "Usage: node_chat --listen <port> [--name X] [--peer host:port]...\n";
-        return std::nullopt;
-    }
-    return a;
-}
-
-// -------------------------
-// main()
-// -------------------------
-int main(int argc, char** argv) {
-    auto args = parse_args(argc, argv);
-    if (!args) return 1;
-
-    try {
-        asio::io_context io;
-
-        auto node = std::make_shared<Node>(io, args->name, args->listen, args->peers);
-        node->start();
-
-        io.run(); // boucle Asio (réseau)
-
-    } catch (const std::exception& e) {
-        std::cerr << "fatal: " << e.what() << "\n";
-        return 2;
-    }
-    return 0;
-}

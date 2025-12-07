@@ -88,14 +88,14 @@ inline MsgType parse_type(std::string_view s) {
 
 // Représentation "logique" après parse d'une ligne.
 struct ParsedLine {
-    int version = 0;         // attendu: 1
-    MsgType type = MsgType::UNKNOWN;
-    std::vector<std::string> fields; // champs spécifiques à TYPE (déjà sans "version" ni "TYPE")
+    int version = 0;                // attendu: 1
+    std::string type;               // type brut, ex: "JOIN", "CHAT", "MY_CUSTOM"
+    MsgType builtin = MsgType::UNKNOWN; // interprétation éventuelle côté coeur P2P
+    std::vector<std::string> fields;    // tous les champs après TYPE
 };
 
 // Parse une ligne brute "1|TYPE|f1|f2|...\n" (le '\n' peut être absent si déjà retiré).
 inline std::optional<ParsedLine> parse_line(std::string_view raw_line) {
-    // Retire un éventuel '\n' en fin de ligne
     if (!raw_line.empty() && raw_line.back() == '\n') {
         raw_line.remove_suffix(1);
     }
@@ -103,45 +103,60 @@ inline std::optional<ParsedLine> parse_line(std::string_view raw_line) {
     auto parts = split(raw_line, '|');
     if (parts.size() < 2) return std::nullopt;
 
-    // parts[0] = version, parts[1] = TYPE
     int ver = 0;
     try {
         ver = std::stoi(parts[0]);
     } catch (...) { return std::nullopt; }
 
-    MsgType t = parse_type(parts[1]);
+    std::string type_str = std::move(parts[1]);
+    MsgType builtin = parse_type(type_str);
 
     std::vector<std::string> fields;
     fields.reserve(parts.size() > 2 ? parts.size() - 2 : 0);
-    for (size_t i = 2; i < parts.size(); ++i) fields.push_back(std::move(parts[i]));
+    for (size_t i = 2; i < parts.size(); ++i) {
+        fields.push_back(std::move(parts[i]));
+    }
 
-    return ParsedLine{ver, t, std::move(fields)};
+    return ParsedLine{ver, std::move(type_str), builtin, std::move(fields)};
 }
+
+inline std::string make_message(std::string type, std::vector<std::string> fields) {
+    std::vector<std::string> f;
+    f.reserve(2 + fields.size());
+    f.push_back("1");
+    f.push_back(std::move(type));
+    for (auto &x : fields) {
+        f.push_back(std::move(x));
+    }
+    return join(f, '|') + "\n";
+}
+
 
 // Encodeurs conviviaux (renvoient une ligne prête à envoyer, terminée par '\n')
 inline std::string make_JOIN(std::string node_id, std::string name_, std::string host, uint16_t port) {
-    std::vector<std::string> f = {
-        "1", "JOIN", std::move(node_id), std::move(name_), std::move(host), std::to_string(port)
-    };
-    return join(f, '|') + "\n";
+    return make_message("JOIN", {
+        std::move(node_id),
+        std::move(name_),
+        std::move(host),
+        std::to_string(port)
+    });
 }
 
 inline std::string make_PEERS(const std::vector<std::string>& endpoints) {
-    // endpoints sous forme "host:port"
-    std::vector<std::string> f;
-    f.reserve(3 + endpoints.size());
-    f.push_back("1");
-    f.push_back("PEERS");
-    f.push_back(std::to_string(endpoints.size()));
-    for (auto& ep : endpoints) f.push_back(ep);
-    return join(f, '|') + "\n";
+    std::vector<std::string> fields;
+    fields.reserve(1 + endpoints.size());
+    fields.push_back(std::to_string(endpoints.size()));
+    for (auto &ep : endpoints) fields.push_back(ep);
+    return make_message("PEERS", std::move(fields));
 }
 
 inline std::string make_CHAT(std::string msg_id, std::string sender_id, std::string name_, std::string payload) {
-    std::vector<std::string> f = {
-        "1", "CHAT", std::move(msg_id), std::move(sender_id), std::move(name_), std::move(payload)
-    };
-    return join(f, '|') + "\n";
+    return make_message("CHAT", {
+        std::move(msg_id),
+        std::move(sender_id),
+        std::move(name_),
+        std::move(payload)
+    });
 }
 
 // -----------------------------
