@@ -62,6 +62,39 @@ private:
         }
     }
 
+        // -------------------------
+    // Envoi d'un message de chat (commande locale)
+    // -------------------------
+    void send_chat(const std::string& text) {
+        auto node = node_;
+        if (!node) return;
+
+        // Construire un message CHAT
+        std::string msg = make_CHAT(
+            gen_msg_id(),
+            node->node_id(),
+            node->name(),
+            text
+        );
+
+        // Marquer comme vu + afficher côté local, comme si on recevait nous-même
+        if (auto parsed = parse_line(msg)) {
+            if (parsed->type == "CHAT" && parsed->fields.size() >= 4) {
+                const std::string& msg_id  = parsed->fields[0];
+                const std::string& payload = parsed->fields[3];
+                seen_.seen_or_insert(msg_id);
+                std::cout << "[" << node->name() << "] " << payload << "\n";
+            }
+        }
+
+        // Diffuser aux pairs
+        node->broadcast(msg);
+    }
+
+
+       // -------------------------
+    // Boucle d'input locale = interpréteur de commandes
+    // -------------------------
     void run_input_loop() {
         while (!stop_) {
             std::string line;
@@ -70,29 +103,35 @@ private:
                 break;
             }
 
-            auto node = node_;
-            if (!node) break;
+            // Trim simple
+            if (line.empty()) continue;
 
-            // Construire un message CHAT
-            std::string msg = make_CHAT(
-                gen_msg_id(),
-                node->node_id(),
-                node->name(),
-                line
-            );
-
-            // Marquer comme vu + afficher côté local
-            if (auto parsed = parse_line(msg)) {
-                if (parsed->type == "CHAT" && parsed->fields.size() >= 4) {
-                    const std::string& msg_id  = parsed->fields[0];
-                    const std::string& payload = parsed->fields[3];
-                    seen_.seen_or_insert(msg_id);
-                    std::cout << "[" << node->name() << "] " << payload << "\n";
-                }
+            // Parsing commande : premier mot = commande, le reste = arguments
+            std::istringstream iss(line);
+            std::string cmd;
+            if (!(iss >> cmd)) {
+                continue; // ligne vide ou espaces
+            }
+            std::string args;
+            std::getline(iss, args);
+            if (!args.empty() && args[0] == ' ') {
+                args.erase(0, 1); // enlever l'espace initial
             }
 
-            // Diffuser aux pairs
-            node->broadcast(msg);
+            // Normaliser la commande en minuscule
+            std::transform(cmd.begin(), cmd.end(), cmd.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+            if (cmd == "chat") {
+                if (args.empty()) {
+                    std::cout << "(usage) chat <message>\n";
+                    continue;
+                }
+                send_chat(args);
+            } else {
+                std::cout << "Commande inconnue: " << cmd
+                          << " (ex: chat <message>)\n";
+            }
         }
     }
 
