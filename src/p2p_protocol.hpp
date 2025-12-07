@@ -18,9 +18,9 @@
    - Une ligne = un message, terminé par '\n'
    - Séparateur de champs: '|'
    - Schémas supportés:
-       1|JOIN|<node_id>|<host>|<port>\n
+       1|JOIN|<node_id>|<name_node>|<host>|<port>\n
        1|PEERS|<n>|h1:p1|h2:p2|...\n
-       1|CHAT|<msg_id>|<sender_id>|<payload...>\n
+       1|CHAT|<msg_id>|<sender_id>|<name_node>|<payload...>\n
    - Remarque: le payload peut contenir des espaces (et même '|'
      si vous le voulez), mais pour rester simple, évitez '|' dans le texte.
 */
@@ -119,9 +119,9 @@ inline std::optional<ParsedLine> parse_line(std::string_view raw_line) {
 }
 
 // Encodeurs conviviaux (renvoient une ligne prête à envoyer, terminée par '\n')
-inline std::string make_JOIN(std::string node_id, std::string host, uint16_t port) {
+inline std::string make_JOIN(std::string node_id, std::string name_, std::string host, uint16_t port) {
     std::vector<std::string> f = {
-        "1", "JOIN", std::move(node_id), std::move(host), std::to_string(port)
+        "1", "JOIN", std::move(node_id), std::move(name_), std::move(host), std::to_string(port)
     };
     return join(f, '|') + "\n";
 }
@@ -137,9 +137,9 @@ inline std::string make_PEERS(const std::vector<std::string>& endpoints) {
     return join(f, '|') + "\n";
 }
 
-inline std::string make_CHAT(std::string msg_id, std::string sender_id, std::string payload) {
+inline std::string make_CHAT(std::string msg_id, std::string sender_id, std::string name_, std::string payload) {
     std::vector<std::string> f = {
-        "1", "CHAT", std::move(msg_id), std::move(sender_id), std::move(payload)
+        "1", "CHAT", std::move(msg_id), std::move(sender_id), std::move(name_), std::move(payload)
     };
     return join(f, '|') + "\n";
 }

@@ -141,7 +141,7 @@ public:
             std::string line;
             while (std::getline(std::cin, line)) {
                 // Encapsule en CHAT (msg_id unique)
-                std::string msg = make_CHAT(gen_msg_id(), self->node_id_, line);
+                std::string msg = make_CHAT(gen_msg_id(), self->node_id_, self->name_, line);
                 // Diffuse localement (affiche) + envoie aux pairs
                 self->on_chat_local(msg);
             }
@@ -175,8 +175,8 @@ public:
     void on_chat_local(const std::string& chat_line) {
         // Affiche localement pour retour utilisateur
         auto p = parse_line(chat_line);
-        if (p && p->type == MsgType::CHAT && p->fields.size() >= 3) {
-            const std::string& payload = p->fields[2];
+        if (p && p->type == MsgType::CHAT && p->fields.size() >= 4) {
+            const std::string& payload = p->fields[3];
             std::cout << "[" << name_ << "] " << payload << "\n";
             // Dédup locale: marque comme vu avant d'envoyer (sinon renverra boucle locale si écho)
             if (p->fields.size() >= 1) {
@@ -206,7 +206,7 @@ private:
 
                     // Dès qu'une session entrante s'ouvre, on lui envoie notre JOIN
                     auto host = local_host_guess();
-                    session->deliver(make_JOIN(node_id_, host, listen_port_));
+                    session->deliver(make_JOIN(node_id_, name_, host, listen_port_));
 
                     // Et on lui partage quelques endpoints connus (PEERS)
                     session->deliver(make_PEERS(current_endpoints()));
@@ -235,12 +235,15 @@ private:
                 if (!ec) {
                     add_session(session);
                     session->start();
-
+                    
+                    
                     // À l'ouverture, on annonce notre présence (JOIN)
-                    session->deliver(make_JOIN(node_id_, local_host_guess(), listen_port_));
+                    session->deliver(make_JOIN(node_id_, name_, local_host_guess(), listen_port_));
+                    
 
                     // Puis on demande/partage la vue réseau (PEERS)
                     session->deliver(make_PEERS(current_endpoints()));
+                    
                 } else {
                     std::cerr << "[" << name_ << "] connect_to " << host << ":" << port
                               << " failed: " << ec.message() << "\n";
@@ -255,12 +258,13 @@ private:
         // 1|JOIN|<node_id>|<host>|<port>
         if (p.fields.size() < 3) return;
         const std::string& nid  = p.fields[0];
-        const std::string& host = p.fields[1];
+        const std::string& name_other_node  = p.fields[1];
+        const std::string& host = p.fields[2];
         uint16_t port = 0;
-        try { port = static_cast<uint16_t>(std::stoi(p.fields[2])); } catch (...) { return; }
+        try { port = static_cast<uint16_t>(std::stoi(p.fields[3])); } catch (...) { return; }
 
         // Log simple
-        std::cout << "[" << name_ << "] JOIN from " << nid
+        std::cout << "[" << name_ << "] JOIN from " << "(nom: " << name_other_node << " | id: '" << nid << "')"
                   << " at " << host << ":" << port
                   << " via " << src->remote_endpoint_str() << "\n";
 
@@ -272,7 +276,7 @@ private:
         maybe_connect_if_new(host, port);
 
         // Transmet le JOIN aux autres pairs (gossip/flood)
-        // comment pour le moment --> relay_to_others(make_JOIN(nid, host, port), src);
+        // comment pour le moment --> relay_to_others(make_JOIN(nid, name_, host, port), src);
     }
 
     void handle_PEERS(const ParsedLine& p, std::shared_ptr<Session> /*src*/) {
@@ -297,16 +301,17 @@ private:
 
     void handle_CHAT(const ParsedLine& p, std::shared_ptr<Session> src, const std::string& raw) {
         // 1|CHAT|<msg_id>|<sender_id>|<payload>
-        if (p.fields.size() < 3) return;
+        if (p.fields.size() < 4) return;
         const std::string& msg_id = p.fields[0];
         const std::string& sender = p.fields[1];
-        const std::string& payload = p.fields[2];
+         const std::string& sender_name = p.fields[2];
+        const std::string& payload = p.fields[3];
 
         // Déduplication: si déjà vu -> on ne relaie pas, on n'affiche pas
         if (seen_.seen_or_insert(msg_id)) return;
 
         // Affiche localement
-        std::cout << "[" << sender << "] " << payload << "\n";
+        std::cout << "[" << sender_name << "] " << payload << "\n";
 
         // Relaye aux autres pairs (sauf la source)
         relay_to_others(raw, src);
@@ -392,6 +397,7 @@ private:
     tcp::acceptor acceptor_;
     uint16_t listen_port_;
     std::vector<std::pair<std::string, uint16_t>> bootstrap_;
+
 
     // Sessions actives (weak_ptr pour permettre auto-nettoyage)
     std::vector<std::weak_ptr<Session>> sessions_;
